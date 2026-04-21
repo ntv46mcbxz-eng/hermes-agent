@@ -7151,6 +7151,9 @@ For more help on a command:
         action="append",
         help="Attach a skill. Repeat to add multiple skills.",
     )
+    cron_create.add_argument("--model", help="Optional per-job model override")
+    cron_create.add_argument("--provider", help="Optional per-job provider override")
+    cron_create.add_argument("--base-url", dest="base_url", help="Optional per-job base URL override")
     cron_create.add_argument(
         "--script",
         help="Path to a Python script whose stdout is injected into the prompt each run",
@@ -7189,6 +7192,9 @@ For more help on a command:
         action="store_true",
         help="Remove all attached skills from the job",
     )
+    cron_edit.add_argument("--model", help="New per-job model override. Pass empty string to clear.")
+    cron_edit.add_argument("--provider", help="New per-job provider override. Pass empty string to clear.")
+    cron_edit.add_argument("--base-url", dest="base_url", help="New per-job base URL override. Pass empty string to clear.")
     cron_edit.add_argument(
         "--script",
         help="Path to a Python script whose stdout is injected into the prompt each run. Pass empty string to clear.",

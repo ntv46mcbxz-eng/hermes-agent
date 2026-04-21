@@ -33,6 +33,7 @@ if _DEBUG_INTERRUPT:
 
 # Set of thread idents that have been interrupted.
 _interrupted_threads: set[int] = set()
+_global_interrupted = False
 _lock = threading.Lock()
 
 
@@ -44,7 +45,12 @@ def set_interrupt(active: bool, thread_id: int | None = None) -> None:
         thread_id: Target thread ident.  When None, targets the
                    current thread (backward compat for CLI/tests).
     """
-    tid = thread_id if thread_id is not None else threading.current_thread().ident
+    global _global_interrupted
+    if thread_id is None:
+        with _lock:
+            _global_interrupted = active
+        return
+    tid = thread_id
     with _lock:
         if active:
             _interrupted_threads.add(tid)
@@ -67,7 +73,7 @@ def is_interrupted() -> bool:
     """
     tid = threading.current_thread().ident
     with _lock:
-        return tid in _interrupted_threads
+        return _global_interrupted or tid in _interrupted_threads
 
 
 # ---------------------------------------------------------------------------

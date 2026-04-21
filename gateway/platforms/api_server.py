@@ -41,6 +41,9 @@ except ImportError:
     web = None  # type: ignore[assignment]
 
 from gateway.config import Platform, PlatformConfig
+from gateway.thread_task_registry import ThreadTaskRegistry
+from gateway.thread_hub import ThreadHub
+from hermes_constants import get_hermes_home
 from gateway.platforms.base import (
     BasePlatformAdapter,
     SendResult,
@@ -269,6 +272,19 @@ def _multimodal_validation_error(exc: ValueError, *, param: str) -> "web.Respons
         _openai_error(message, code=code, param=param),
         status=400,
     )
+
+
+def _load_simple_env_file(path) -> Dict[str, str]:
+    if not path.exists() or not path.is_file():
+        return {}
+    values: Dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key.strip()] = value.strip()
+    return values
 
 
 def check_api_server_requirements() -> bool:
@@ -586,7 +602,10 @@ class APIServerAdapter(BasePlatformAdapter):
         self._run_streams: Dict[str, "asyncio.Queue[Optional[Dict]]"] = {}
         # Creation timestamps for orphaned-run TTL sweep
         self._run_streams_created: Dict[str, float] = {}
+        self._active_run_agents: Dict[str, Any] = {}
         self._session_db: Optional[Any] = None  # Lazy-init SessionDB for session continuity
+        self._task_registry: Optional[ThreadTaskRegistry] = None
+        self._thread_hub: Optional[ThreadHub] = None
 
     @staticmethod
     def _parse_cors_origins(value: Any) -> tuple[str, ...]:
@@ -696,6 +715,93 @@ class APIServerAdapter(BasePlatformAdapter):
             except Exception as e:
                 logger.debug("SessionDB unavailable for API server: %s", e)
         return self._session_db
+
+    def _ensure_task_registry(self) -> ThreadTaskRegistry:
+        if self._task_registry is None:
+            self._task_registry = ThreadTaskRegistry()
+        return self._task_registry
+
+    def _ensure_thread_hub(self) -> ThreadHub:
+        if self._thread_hub is None:
+            self._thread_hub = ThreadHub()
+        return self._thread_hub
+
+    def _task_has_weixin_binding(self, task: dict[str, Any]) -> bool:
+        thread_id = str(task.get("thread_id") or "").strip()
+        if not thread_id:
+            return False
+        try:
+            bindings = self._ensure_thread_hub().store.get_channel_bindings(thread_id, channel="weixin")
+            return any(binding.get("state") == "active" for binding in bindings)
+        except Exception:
+            logger.debug("[api_server] failed to inspect Weixin bindings for thread %s", thread_id, exc_info=True)
+            return False
+
+    def _format_thread_event_for_weixin(self, binding: dict[str, Any], event: dict[str, Any]) -> str:
+        event_type = str(event.get("event_type") or "")
+        payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+        task_id = str(event.get("task_id") or payload.get("task_id") or "").strip()
+        task = self._ensure_task_registry().get_task(task_id) if task_id else None
+        title = (task or {}).get("title") or payload.get("title") or "Hermes 线程"
+
+        if event_type in {"message.delta", "tool.started", "tool.completed", "reasoning.available", "run.started"}:
+            return ""
+        if event_type == "task.started":
+            return f"▶️ 任务已开始\n{self._task_summary(task) if task else title}"
+        if event_type == "task.resumed":
+            return f"⏯️ 任务已继续\n{self._task_summary(task) if task else title}"
+        if event_type == "task.paused":
+            return f"⏸️ 任务已暂停\n{self._task_summary(task) if task else title}"
+        if event_type == "task.cancelled":
+            return f"🛑 任务已取消\n{self._task_summary(task) if task else title}"
+        if event_type == "task.amended":
+            instruction = str(payload.get("instruction") or "").strip()
+            return f"✍️ 任务已追加要求\n{self._task_summary(task) if task else title}\n\n{instruction}"
+        if event_type == "thread.message":
+            message = payload.get("message") if isinstance(payload.get("message"), dict) else {}
+            channel = str(message.get("channel") or "").strip()
+            if channel == "weixin":
+                return ""
+            author = str(message.get("author_ref") or "browser").strip()
+            content = str(message.get("content") or "").strip()
+            if not content:
+                return ""
+            return f"💬 线程新消息 · {author}\n{title}\n\n{content[-900:]}"
+        if event_type == "run.waiting":
+            desc = str(payload.get("description") or payload.get("preview") or "需要审批").strip()
+            return f"⏳ 任务等待中\n{self._task_summary(task) if task else title}\n\n{desc}"
+        if event_type == "run.completed":
+            output = str(payload.get("output") or "").strip()
+            excerpt = output[-600:] if output else ""
+            body = f"✅ 任务已完成\n{self._task_summary(task) if task else title}"
+            if excerpt:
+                body += f"\n\n{excerpt}"
+            return body
+        if event_type == "run.failed":
+            error = str(payload.get("error") or "Run failed").strip()
+            return f"❌ 任务失败\n{self._task_summary(task) if task else title}\n\n{error}"
+        if event_type == "approval.requested":
+            reason = str(payload.get("reason") or "").strip()
+            return f"⏳ 审批请求\n{self._task_summary(task) if task else title}\n原因: {reason or '未填写'}"
+        if event_type == "approval.approved":
+            return f"✅ 审批已批准\n{self._task_summary(task) if task else title}"
+        if event_type == "approval.denied":
+            reason = str(payload.get("reason") or "").strip()
+            return f"❌ 审批已拒绝\n{self._task_summary(task) if task else title}\n原因: {reason or '未填写'}"
+        return ""
+
+    async def _dispatch_thread_event_to_weixin(self, binding: dict[str, Any], event: dict[str, Any]):
+        chat_id = str(binding.get("external_chat_id") or "").strip()
+        if not chat_id:
+            return True
+        text = self._format_thread_event_for_weixin(binding, event)
+        if not text:
+            return True
+        runner = getattr(self, "gateway_runner", None)
+        adapter = runner.adapters.get(Platform.WEIXIN) if runner and getattr(runner, "adapters", None) else None
+        if adapter is None:
+            return False
+        return await adapter.send(chat_id, text)
 
     # ------------------------------------------------------------------
     # Agent creation helper
@@ -2215,7 +2321,12 @@ class APIServerAdapter(BasePlatformAdapter):
     _MAX_CONCURRENT_RUNS = 10  # Prevent unbounded resource allocation
     _RUN_STREAM_TTL = 300  # seconds before orphaned runs are swept
 
-    def _make_run_event_callback(self, run_id: str, loop: "asyncio.AbstractEventLoop"):
+    def _make_run_event_callback(
+        self,
+        run_id: str,
+        loop: "asyncio.AbstractEventLoop",
+        on_event=None,
+    ):
         """Return a tool_progress_callback that pushes structured events to the run's SSE queue."""
         def _push(event: Dict[str, Any]) -> None:
             q = self._run_streams.get(run_id)
@@ -2225,6 +2336,11 @@ class APIServerAdapter(BasePlatformAdapter):
                 loop.call_soon_threadsafe(q.put_nowait, event)
             except Exception:
                 pass
+            if on_event is not None:
+                try:
+                    loop.call_soon_threadsafe(on_event, event)
+                except Exception:
+                    pass
 
         def _callback(event_type: str, tool_name: str = None, preview: str = None, args=None, **kwargs):
             ts = time.time()
@@ -2256,18 +2372,157 @@ class APIServerAdapter(BasePlatformAdapter):
 
         return _callback
 
+    async def _start_run(
+        self,
+        *,
+        user_message: str,
+        session_id: str,
+        conversation_history: Optional[List[Dict[str, str]]] = None,
+        instructions: Optional[str] = None,
+        on_event=None,
+    ) -> dict[str, Any]:
+        if len(self._run_streams) >= self._MAX_CONCURRENT_RUNS:
+            raise web.HTTPTooManyRequests(
+                text=json.dumps(_openai_error(
+                    f"Too many concurrent runs (max {self._MAX_CONCURRENT_RUNS})",
+                    code="rate_limit_exceeded",
+                )),
+                content_type="application/json",
+            )
+
+        run_id = f"run_{uuid.uuid4().hex}"
+        loop = asyncio.get_running_loop()
+        q: "asyncio.Queue[Optional[Dict]]" = asyncio.Queue()
+        self._run_streams[run_id] = q
+        self._run_streams_created[run_id] = time.time()
+
+        def _emit(event: Dict[str, Any]) -> None:
+            q_for_run = self._run_streams.get(run_id)
+            if q_for_run is not None:
+                try:
+                    q_for_run.put_nowait(event)
+                except Exception:
+                    pass
+            if on_event is not None:
+                try:
+                    on_event(event)
+                except Exception:
+                    logger.debug("[api_server] task event hook failed for %s", run_id, exc_info=True)
+
+        event_cb = self._make_run_event_callback(run_id, loop, on_event=on_event)
+
+        def _text_cb(delta: Optional[str]) -> None:
+            if delta is None:
+                return
+            event = {
+                "event": "message.delta",
+                "run_id": run_id,
+                "timestamp": time.time(),
+                "delta": delta,
+            }
+            try:
+                loop.call_soon_threadsafe(_emit, event)
+            except Exception:
+                pass
+
+        history = list(conversation_history or [])
+        ephemeral_system_prompt = instructions
+
+        async def _run_and_close():
+            try:
+                def _run_sync():
+                    from tools.approval import (
+                        register_gateway_notify,
+                        reset_current_session_key,
+                        set_current_session_key,
+                        unregister_gateway_notify,
+                    )
+
+                    approval_session_key = session_id or run_id
+
+                    def _approval_notify_sync(approval_data: dict[str, Any]) -> None:
+                        event = {
+                            "event": "run.waiting",
+                            "run_id": run_id,
+                            "timestamp": time.time(),
+                            "description": str(approval_data.get("description") or "Approval required"),
+                            "command": str(approval_data.get("command") or ""),
+                            "preview": str(approval_data.get("description") or "Approval required"),
+                        }
+                        try:
+                            loop.call_soon_threadsafe(_emit, event)
+                        except Exception:
+                            logger.debug("[api_server] failed to emit approval wait event for %s", run_id, exc_info=True)
+
+                    agent = self._create_agent(
+                        ephemeral_system_prompt=ephemeral_system_prompt,
+                        session_id=session_id,
+                        stream_delta_callback=_text_cb,
+                        tool_progress_callback=event_cb,
+                    )
+                    self._active_run_agents[run_id] = agent
+                    loop.call_soon_threadsafe(_emit, {
+                        "event": "run.started",
+                        "run_id": run_id,
+                        "timestamp": time.time(),
+                    })
+                    approval_token = set_current_session_key(approval_session_key)
+                    register_gateway_notify(approval_session_key, _approval_notify_sync)
+                    try:
+                        result = agent.run_conversation(
+                            user_message=user_message,
+                            conversation_history=history,
+                            task_id=session_id or run_id,
+                        )
+                    finally:
+                        unregister_gateway_notify(approval_session_key)
+                        reset_current_session_key(approval_token)
+                    usage = {
+                        "input_tokens": getattr(agent, "session_prompt_tokens", 0) or 0,
+                        "output_tokens": getattr(agent, "session_completion_tokens", 0) or 0,
+                        "total_tokens": getattr(agent, "session_total_tokens", 0) or 0,
+                    }
+                    return result, usage
+
+                result, usage = await asyncio.get_running_loop().run_in_executor(None, _run_sync)
+                final_response = result.get("final_response", "") if isinstance(result, dict) else ""
+                _emit({
+                    "event": "run.completed",
+                    "run_id": run_id,
+                    "timestamp": time.time(),
+                    "output": final_response,
+                    "usage": usage,
+                })
+            except Exception as exc:
+                logger.exception("[api_server] run %s failed", run_id)
+                _emit({
+                    "event": "run.failed",
+                    "run_id": run_id,
+                    "timestamp": time.time(),
+                    "error": str(exc),
+                })
+            finally:
+                self._active_run_agents.pop(run_id, None)
+                try:
+                    q.put_nowait(None)
+                except Exception:
+                    pass
+
+        task = asyncio.create_task(_run_and_close())
+        try:
+            self._background_tasks.add(task)
+        except TypeError:
+            pass
+        if hasattr(task, "add_done_callback"):
+            task.add_done_callback(self._background_tasks.discard)
+
+        return {"run_id": run_id, "status": "started"}
+
     async def _handle_runs(self, request: "web.Request") -> "web.Response":
         """POST /v1/runs — start an agent run, return run_id immediately."""
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
-
-        # Enforce concurrency limit
-        if len(self._run_streams) >= self._MAX_CONCURRENT_RUNS:
-            return web.json_response(
-                _openai_error(f"Too many concurrent runs (max {self._MAX_CONCURRENT_RUNS})", code="rate_limit_exceeded"),
-                status=429,
-            )
 
         try:
             body = await request.json()
@@ -2282,33 +2537,8 @@ class APIServerAdapter(BasePlatformAdapter):
         if not user_message:
             return web.json_response(_openai_error("No user message found in input"), status=400)
 
-        run_id = f"run_{uuid.uuid4().hex}"
-        loop = asyncio.get_running_loop()
-        q: "asyncio.Queue[Optional[Dict]]" = asyncio.Queue()
-        self._run_streams[run_id] = q
-        self._run_streams_created[run_id] = time.time()
-
-        event_cb = self._make_run_event_callback(run_id, loop)
-
-        # Also wire stream_delta_callback so message.delta events flow through
-        def _text_cb(delta: Optional[str]) -> None:
-            if delta is None:
-                return
-            try:
-                loop.call_soon_threadsafe(q.put_nowait, {
-                    "event": "message.delta",
-                    "run_id": run_id,
-                    "timestamp": time.time(),
-                    "delta": delta,
-                })
-            except Exception:
-                pass
-
         instructions = body.get("instructions")
         previous_response_id = body.get("previous_response_id")
-
-        # Accept explicit conversation_history from the request body.
-        # Precedence: explicit conversation_history > previous_response_id.
         conversation_history: List[Dict[str, str]] = []
         raw_history = body.get("conversation_history")
         if raw_history:
@@ -2336,81 +2566,630 @@ class APIServerAdapter(BasePlatformAdapter):
                 if instructions is None:
                     instructions = stored.get("instructions")
 
-        # When input is a multi-message array, extract all but the last
-        # message as conversation history (the last becomes user_message).
-        # Only fires when no explicit history was provided.
         if not conversation_history and isinstance(raw_input, list) and len(raw_input) > 1:
             for msg in raw_input[:-1]:
                 if isinstance(msg, dict) and msg.get("role") and msg.get("content"):
                     content = msg["content"]
                     if isinstance(content, list):
-                        # Flatten multi-part content blocks to text
                         content = " ".join(
                             part.get("text", "") for part in content
                             if isinstance(part, dict) and part.get("type") == "text"
                         )
                     conversation_history.append({"role": msg["role"], "content": str(content)})
 
-        session_id = body.get("session_id") or stored_session_id or run_id
-        ephemeral_system_prompt = instructions
+        session_id = body.get("session_id") or stored_session_id or f"run-session-{uuid.uuid4().hex[:10]}"
+        payload = await self._start_run(
+            user_message=user_message,
+            session_id=session_id,
+            conversation_history=conversation_history,
+            instructions=instructions,
+        )
+        return web.json_response(payload, status=202)
 
-        async def _run_and_close():
-            try:
-                agent = self._create_agent(
-                    ephemeral_system_prompt=ephemeral_system_prompt,
-                    session_id=session_id,
-                    stream_delta_callback=_text_cb,
-                    tool_progress_callback=event_cb,
-                )
-                def _run_sync():
-                    r = agent.run_conversation(
-                        user_message=user_message,
-                        conversation_history=conversation_history,
-                        task_id="default",
-                    )
-                    u = {
-                        "input_tokens": getattr(agent, "session_prompt_tokens", 0) or 0,
-                        "output_tokens": getattr(agent, "session_completion_tokens", 0) or 0,
-                        "total_tokens": getattr(agent, "session_total_tokens", 0) or 0,
-                    }
-                    return r, u
-
-                result, usage = await asyncio.get_running_loop().run_in_executor(None, _run_sync)
-                final_response = result.get("final_response", "") if isinstance(result, dict) else ""
-                q.put_nowait({
-                    "event": "run.completed",
-                    "run_id": run_id,
-                    "timestamp": time.time(),
-                    "output": final_response,
-                    "usage": usage,
-                })
-            except Exception as exc:
-                logger.exception("[api_server] run %s failed", run_id)
-                try:
-                    q.put_nowait({
-                        "event": "run.failed",
-                        "run_id": run_id,
-                        "timestamp": time.time(),
-                        "error": str(exc),
-                    })
-                except Exception:
-                    pass
-            finally:
-                # Sentinel: signal SSE stream to close
-                try:
-                    q.put_nowait(None)
-                except Exception:
-                    pass
-
-        task = asyncio.create_task(_run_and_close())
+    def interrupt_run(self, run_id: str, reason: str = "Interrupted by operator") -> bool:
+        agent = self._active_run_agents.get(run_id)
+        if agent is None:
+            return False
         try:
-            self._background_tasks.add(task)
-        except TypeError:
-            pass
-        if hasattr(task, "add_done_callback"):
-            task.add_done_callback(self._background_tasks.discard)
+            agent.interrupt(reason)
+            return True
+        except Exception:
+            logger.debug("[api_server] failed to interrupt run %s", run_id, exc_info=True)
+            return False
 
-        return web.json_response({"run_id": run_id, "status": "started"}, status=202)
+    async def _handle_interrupt_run(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        run_id = request.match_info["run_id"]
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        reason = str(body.get("reason") or "Interrupted by operator")
+        interrupted = self.interrupt_run(run_id, reason=reason)
+        if not interrupted:
+            return web.json_response(_openai_error(f"Run not found or no longer active: {run_id}", code="run_not_found"), status=404)
+        return web.json_response({"run_id": run_id, "interrupted": True})
+
+    def _resolve_weixin_target(self, task: dict[str, Any]) -> tuple[str, str]:
+        chat_id = str(task.get("weixin_chat_id") or "").strip()
+        chat_name = str(task.get("weixin_chat_name") or "").strip()
+        if chat_id:
+            return chat_id, chat_name
+        runner = getattr(self, "gateway_runner", None)
+        if runner and getattr(runner, "config", None):
+            home = runner.config.get_home_channel(Platform.WEIXIN)
+            if home:
+                return home.chat_id, home.name or ""
+        env = _load_simple_env_file(get_hermes_home() / ".env")
+        fallback_chat_id = str(env.get("WEIXIN_HOME_CHANNEL") or "").strip()
+        if fallback_chat_id:
+            return fallback_chat_id, str(env.get("WEIXIN_HOME_CHANNEL_NAME") or "").strip()
+        return "", ""
+
+    async def _notify_weixin_task(self, task: dict[str, Any], text: str) -> None:
+        if not task.get("notify_weixin"):
+            return
+        if self._task_has_weixin_binding(task):
+            return
+        chat_id, _ = self._resolve_weixin_target(task)
+        if not chat_id:
+            return
+        runner = getattr(self, "gateway_runner", None)
+        adapter = runner.adapters.get(Platform.WEIXIN) if runner and getattr(runner, "adapters", None) else None
+        if adapter is None:
+            return
+        result = await adapter.send(chat_id, text)
+        if not result.success:
+            logger.warning("[api_server] failed to notify Weixin for task %s: %s", task.get("task_id"), result.error)
+
+    def _task_summary(self, task: dict[str, Any]) -> str:
+        return (
+            f"[{task['task_id']}] {task.get('title') or 'Untitled'}\n"
+            f"status: {task.get('status')}\n"
+            f"session: {task.get('session_id')}\n"
+            f"run: {task.get('current_run_id') or 'n/a'}"
+        )
+
+    def _build_resume_prompt(self, task: dict[str, Any]) -> str:
+        last_output = str(task.get("last_output") or "").strip()
+        progress = last_output[-1200:] if last_output else "No preserved partial output."
+        return (
+            f"Continue the paused task \"{task.get('title') or task['task_id']}\".\n\n"
+            f"Original task request:\n{task.get('prompt') or ''}\n\n"
+            f"Latest known progress or output:\n{progress}"
+        )
+
+    def _build_amend_prompt(self, task: dict[str, Any], instruction: str) -> str:
+        last_output = str(task.get("last_output") or "").strip()
+        progress = last_output[-1600:] if last_output else "No preserved partial output."
+        return (
+            f"Continue the existing task \"{task.get('title') or task['task_id']}\".\n\n"
+            f"Original task request:\n{task.get('prompt') or ''}\n\n"
+            f"New operator instruction:\n{instruction}\n\n"
+            f"Latest known progress or output:\n{progress}\n\n"
+            "Incorporate the new instruction into the same task instead of starting over unless that is clearly necessary."
+        )
+
+    def _make_task_event_hook(self, task_id: str):
+        registry = self._ensure_task_registry()
+        thread_hub = self._ensure_thread_hub()
+
+        def _hook(event: dict[str, Any]) -> None:
+            task = registry.apply_event(task_id, event)
+            event_name = str(event.get("event") or "")
+            thread_id = str(task.get("thread_id") or registry.get_thread_id_for_task(task_id) or "").strip()
+            if event_name == "run.started":
+                asyncio.create_task(self._notify_weixin_task(task, f"▶️ Task started\n{self._task_summary(task)}"))
+            elif event_name == "run.completed":
+                excerpt = str(task.get("last_output") or "").strip()[-600:]
+                if excerpt and thread_id:
+                    try:
+                        thread_hub.append_message(
+                            thread_id=thread_id,
+                            channel="assistant",
+                            role="assistant",
+                            author_ref="hermes",
+                            content=excerpt,
+                        )
+                    except Exception:
+                        logger.debug("[api_server] failed to append assistant completion to thread %s", thread_id, exc_info=True)
+                body = f"✅ Task completed\n{self._task_summary(task)}"
+                if excerpt:
+                    body += f"\n\n{excerpt}"
+                asyncio.create_task(self._notify_weixin_task(task, body))
+            elif event_name == "run.waiting":
+                desc = str(event.get("description") or "Approval required")
+                if desc and thread_id:
+                    try:
+                        thread_hub.append_message(
+                            thread_id=thread_id,
+                            channel="system",
+                            role="system",
+                            author_ref="hermes",
+                            content=f"审批等待：{desc}",
+                        )
+                    except Exception:
+                        logger.debug("[api_server] failed to append waiting state to thread %s", thread_id, exc_info=True)
+                asyncio.create_task(
+                    self._notify_weixin_task(
+                        task,
+                        f"⏳ Task waiting\n{self._task_summary(task)}\n\n{desc}",
+                    )
+                )
+            elif event_name == "run.failed":
+                failure_text = str(task.get("last_error") or event.get("error") or "").strip()
+                if failure_text and thread_id:
+                    try:
+                        thread_hub.append_message(
+                            thread_id=thread_id,
+                            channel="system",
+                            role="system",
+                            author_ref="hermes",
+                            content=f"任务失败：{failure_text}",
+                        )
+                    except Exception:
+                        logger.debug("[api_server] failed to append failure state to thread %s", thread_id, exc_info=True)
+                asyncio.create_task(
+                    self._notify_weixin_task(
+                        task,
+                        f"❌ Task failed\n{self._task_summary(task)}\n\n{failure_text}",
+                    )
+                )
+
+        return _hook
+
+    async def create_managed_task(
+        self,
+        *,
+        title: str,
+        prompt: str,
+        source: str = "browser",
+        notify_weixin: bool = False,
+        weixin_chat_id: str = "",
+        weixin_chat_name: str = "",
+    ) -> dict[str, Any]:
+        registry = self._ensure_task_registry()
+        session_id = f"task-session-{uuid.uuid4().hex[:10]}"
+        task = registry.create_task(
+            title=title,
+            prompt=prompt,
+            source=source,
+            session_id=session_id,
+            notify_weixin=notify_weixin,
+            weixin_chat_id=weixin_chat_id,
+            weixin_chat_name=weixin_chat_name,
+        )
+        thread_id = task.get("thread_id") or registry.get_thread_id_for_task(task["task_id"])
+        if thread_id:
+            self._ensure_thread_hub().append_message(
+                thread_id=thread_id,
+                channel=source or "browser",
+                role="user",
+                author_ref=source or "browser",
+                content=prompt,
+            )
+        resolved_chat_id, resolved_chat_name = self._resolve_weixin_target(task)
+        if notify_weixin and not resolved_chat_id:
+            raise web.HTTPBadRequest(
+                text=json.dumps(_openai_error("Weixin notifications are enabled but no Weixin target is configured.", code="missing_weixin_target")),
+                content_type="application/json",
+            )
+        if resolved_chat_id:
+            registry.bind_channel(
+                task["task_id"],
+                channel="weixin",
+                external_chat_id=resolved_chat_id,
+                external_user_id="",
+            )
+            task["weixin_chat_id"] = resolved_chat_id
+            if resolved_chat_name and not task.get("weixin_chat_name"):
+                task["weixin_chat_name"] = resolved_chat_name
+        payload = await self._start_run(
+            user_message=prompt,
+            session_id=task["session_id"],
+            on_event=self._make_task_event_hook(task["task_id"]),
+        )
+        return registry.attach_run(task["task_id"], payload["run_id"])
+
+    async def resume_managed_task(self, task_id: str) -> dict[str, Any]:
+        registry = self._ensure_task_registry()
+        task = registry.resume_task(task_id)
+        resumed_task = await self._start_run(
+            user_message=self._build_resume_prompt(task),
+            session_id=task["session_id"],
+            on_event=self._make_task_event_hook(task_id),
+        )
+        attached = registry.attach_run(task_id, resumed_task["run_id"], resumed=True)
+        await self._notify_weixin_task(attached, f"⏯️ Task resumed\n{self._task_summary(attached)}")
+        return attached
+
+    async def amend_managed_task(self, task_id: str, instruction: str) -> dict[str, Any]:
+        registry = self._ensure_task_registry()
+        task = registry.get_task(task_id)
+        if not task:
+            raise web.HTTPNotFound()
+        run_id = str(task.get("current_run_id") or "")
+        if run_id:
+            self.interrupt_run(run_id, reason=f"Task {task_id} amended by operator")
+            try:
+                registry.pause_task(task_id)
+            except ValueError:
+                pass
+        amended_task = registry.amend_task(task_id, instruction)
+        resumed_task = await self._start_run(
+            user_message=self._build_amend_prompt(amended_task, instruction),
+            session_id=amended_task["session_id"],
+            on_event=self._make_task_event_hook(task_id),
+        )
+        attached = registry.attach_run(task_id, resumed_task["run_id"], resumed=True)
+        attached["latest_instruction"] = instruction
+        attached["amendment_count"] = amended_task.get("amendment_count", 0)
+        attached["amendments"] = amended_task.get("amendments", [])
+        await self._notify_weixin_task(
+            attached,
+            f"✍️ Task updated\n{self._task_summary(attached)}\n\nNew instruction:\n{instruction}",
+        )
+        return attached
+
+    async def pause_managed_task(self, task_id: str) -> dict[str, Any]:
+        registry = self._ensure_task_registry()
+        task = registry.get_task(task_id)
+        if not task:
+            raise web.HTTPNotFound()
+        run_id = str(task.get("current_run_id") or "")
+        if run_id:
+            self.interrupt_run(run_id, reason=f"Task {task_id} paused by operator")
+        paused = registry.pause_task(task_id)
+        await self._notify_weixin_task(paused, f"⏸️ Task paused\n{self._task_summary(paused)}")
+        return paused
+
+    async def cancel_managed_task(self, task_id: str) -> dict[str, Any]:
+        registry = self._ensure_task_registry()
+        task = registry.get_task(task_id)
+        if not task:
+            raise web.HTTPNotFound()
+        run_id = str(task.get("current_run_id") or "")
+        if run_id:
+            self.interrupt_run(run_id, reason=f"Task {task_id} cancelled by operator")
+        cancelled = registry.cancel_task(task_id)
+        await self._notify_weixin_task(cancelled, f"🛑 Task cancelled\n{self._task_summary(cancelled)}")
+        return cancelled
+
+    async def request_approval_managed_task(self, task_id: str, reason: str = "") -> dict[str, Any]:
+        """Request approval for a task."""
+        registry = self._ensure_task_registry()
+        task = registry.get_task(task_id)
+        if not task:
+            raise web.HTTPNotFound()
+        # If task is running, we may need to pause it? For now, just request approval.
+        requested = registry.request_approval(task_id, reason)
+        await self._notify_weixin_task(requested, f"⏳ 审批请求\n{self._task_summary(requested)}\n原因: {reason}")
+        return requested
+
+    async def approve_managed_task(self, task_id: str) -> dict[str, Any]:
+        """Approve a task that is waiting for approval."""
+        registry = self._ensure_task_registry()
+        task = registry.get_task(task_id)
+        if not task:
+            raise web.HTTPNotFound()
+        approved = registry.approve_task(task_id)
+        await self._notify_weixin_task(approved, f"✅ 任务已批准\n{self._task_summary(approved)}")
+        return approved
+
+    async def deny_managed_task(self, task_id: str, reason: str = "") -> dict[str, Any]:
+        """Deny approval for a task."""
+        registry = self._ensure_task_registry()
+        task = registry.get_task(task_id)
+        if not task:
+            raise web.HTTPNotFound()
+        denied = registry.deny_task(task_id, reason)
+        await self._notify_weixin_task(denied, f"❌ 任务已拒绝\n{self._task_summary(denied)}\n原因: {reason}")
+        return denied
+
+    async def bind_thread_to_weixin(
+        self,
+        thread_id: str,
+        *,
+        chat_id: str,
+        user_id: str = "",
+        chat_name: str = "",
+    ) -> dict[str, Any]:
+        """Bind a thread's primary task to a specific Weixin conversation."""
+        thread_hub = self._ensure_thread_hub()
+        registry = self._ensure_task_registry()
+        timeline = thread_hub.load_thread_timeline(thread_id)
+        thread = timeline.get("thread", {})
+        primary_task_id = str(thread.get("primary_task_id") or "").strip()
+        if not primary_task_id:
+            raise ValueError("Thread has no primary task")
+        binding = registry.bind_channel(
+            primary_task_id,
+            channel="weixin",
+            external_chat_id=str(chat_id or "").strip(),
+            external_user_id=str(user_id or "").strip(),
+        )
+        updated_task = registry.set_weixin_target(
+            primary_task_id,
+            chat_id=str(chat_id or "").strip(),
+            chat_name=str(chat_name or "").strip(),
+        ) or registry.get_task(primary_task_id)
+        payload = {
+            "thread_id": thread_id,
+            "task": updated_task,
+            "binding": binding,
+        }
+        if updated_task:
+            await self._notify_weixin_task(
+                updated_task,
+                f"🔗 线程已绑定到当前微信会话\n{self._task_summary(updated_task)}",
+            )
+        return payload
+
+    async def _handle_list_tasks(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        limit = int(request.query.get("limit", "50"))
+        tasks = self._ensure_task_registry().list_tasks(limit=limit)
+        return web.json_response({"tasks": tasks})
+
+    async def _handle_get_task(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        task_id = request.match_info["task_id"]
+        task = self._ensure_task_registry().get_task(task_id)
+        if not task:
+            return web.json_response(_openai_error(f"Task not found: {task_id}", code="task_not_found"), status=404)
+        return web.json_response(task)
+
+    async def _handle_create_task(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(_openai_error("Invalid JSON"), status=400)
+        prompt = str(body.get("prompt") or "").strip()
+        if not prompt:
+            return web.json_response(_openai_error("Missing 'prompt' field"), status=400)
+        title = str(body.get("title") or "").strip() or prompt[:72]
+        notify_weixin = bool(body.get("notify_weixin"))
+        task = await self.create_managed_task(
+            title=title,
+            prompt=prompt,
+            source=str(body.get("source") or "browser"),
+            notify_weixin=notify_weixin,
+            weixin_chat_id=str(body.get("weixin_chat_id") or ""),
+            weixin_chat_name=str(body.get("weixin_chat_name") or ""),
+        )
+        return web.json_response(task, status=201)
+
+    async def _handle_task_action(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        task_id = request.match_info["task_id"]
+        action = request.match_info["action"]
+        try:
+            if action == "pause":
+                payload = await self.pause_managed_task(task_id)
+            elif action == "resume":
+                payload = await self.resume_managed_task(task_id)
+            elif action == "amend":
+                try:
+                    body = await request.json()
+                except Exception:
+                    body = {}
+                instruction = str(body.get("instruction") or "").strip()
+                if not instruction:
+                    return web.json_response(_openai_error("Missing 'instruction' field"), status=400)
+                payload = await self.amend_managed_task(task_id, instruction)
+            elif action == "cancel":
+                payload = await self.cancel_managed_task(task_id)
+            elif action == "request_approval":
+                try:
+                    body = await request.json()
+                except Exception:
+                    body = {}
+                reason = str(body.get("reason") or "").strip()
+                payload = await self.request_approval_managed_task(task_id, reason)
+            elif action == "approve":
+                payload = await self.approve_managed_task(task_id)
+            elif action == "deny":
+                try:
+                    body = await request.json()
+                except Exception:
+                    body = {}
+                reason = str(body.get("reason") or "").strip()
+                payload = await self.deny_managed_task(task_id, reason)
+            else:
+                raise web.HTTPNotFound()
+        except ValueError as exc:
+            return web.json_response(_openai_error(str(exc), code="invalid_task_state"), status=409)
+        return web.json_response(payload)
+
+    # ------------------------------------------------------------------
+    # Thread endpoints
+    # ------------------------------------------------------------------
+
+    async def _handle_list_threads(self, request: "web.Request") -> "web.Response":
+        """GET /api/threads — list all threads."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        limit = int(request.query.get("limit", "50"))
+        status = request.query.get("status")
+        channel = request.query.get("channel")
+        thread_hub = self._ensure_thread_hub()
+        threads = thread_hub.store.list_threads(limit=limit, status=status, channel=channel)
+        return web.json_response({"threads": threads})
+
+    async def _handle_get_thread(self, request: "web.Request") -> "web.Response":
+        """GET /api/threads/{thread_id} — get thread details and timeline."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        thread_id = request.match_info["thread_id"]
+        thread_hub = self._ensure_thread_hub()
+        try:
+            timeline = thread_hub.load_thread_timeline(thread_id)
+            return web.json_response(timeline)
+        except ValueError as exc:
+            return web.json_response(_openai_error(f"Thread not found: {thread_id}", code="thread_not_found"), status=404)
+
+    async def _handle_create_thread(self, request: "web.Request") -> "web.Response":
+        """POST /api/threads — create a new thread."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(_openai_error("Invalid JSON"), status=400)
+        
+        title = str(body.get("title") or "").strip()
+        if not title:
+            # Auto-generate title from prompt
+            prompt = str(body.get("prompt") or "").strip()
+            if not prompt:
+                return web.json_response(_openai_error("Missing 'prompt' field"), status=400)
+            title = prompt[:72]
+        
+        # If prompt provided, start a task in this thread
+        prompt = str(body.get("prompt") or "").strip()
+        if prompt:
+            task = await self.create_managed_task(
+                title=title,
+                prompt=prompt,
+                source="browser",
+                notify_weixin=bool(body.get("notify_weixin")),
+                weixin_chat_id=str(body.get("weixin_chat_id") or ""),
+                weixin_chat_name=str(body.get("weixin_chat_name") or ""),
+            )
+            thread_id = task.get("thread_id") or self._ensure_task_registry().get_thread_id_for_task(task["task_id"])
+            if not thread_id:
+                return web.json_response(_openai_error("Task was created without a thread binding", code="thread_not_bound"), status=500)
+            timeline = self._ensure_thread_hub().load_thread_timeline(thread_id)
+            timeline["task"] = task
+            return web.json_response(timeline, status=201)
+
+        thread = self._ensure_thread_hub().create_thread(title)
+        return web.json_response({"thread": thread, "messages": [], "events": [], "total_messages": 0, "total_events": 0}, status=201)
+
+    async def _handle_thread_message(self, request: "web.Request") -> "web.Response":
+        """POST /api/threads/{thread_id}/messages — send message to thread."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        thread_id = request.match_info["thread_id"]
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(_openai_error("Invalid JSON"), status=400)
+        
+        content = str(body.get("content") or "").strip()
+        if not content:
+            return web.json_response(_openai_error("Missing 'content' field"), status=400)
+        
+        channel = str(body.get("channel") or "browser")
+        role = str(body.get("role") or "user")
+        author_ref = str(body.get("author_ref") or "user")
+        
+        thread_hub = self._ensure_thread_hub()
+        try:
+            message = thread_hub.append_message(thread_id, channel, role, author_ref, content)
+            timeline = thread_hub.load_thread_timeline(thread_id)
+            primary_task_id = str((timeline.get("thread") or {}).get("primary_task_id") or "").strip()
+            updated_task = None
+            if not (role == "user" and primary_task_id):
+                thread_hub.append_event(
+                    thread_id=thread_id,
+                    event_type="thread.message",
+                    payload={"message": message},
+                    task_id=primary_task_id or None,
+                )
+            if role == "user" and primary_task_id:
+                updated_task = await self.amend_managed_task(primary_task_id, content)
+            payload = {"message": message}
+            if updated_task is not None:
+                payload["task"] = updated_task
+            return web.json_response(payload, status=201)
+        except ValueError as exc:
+            return web.json_response(_openai_error(str(exc), code="thread_not_found"), status=404)
+
+    async def _handle_thread_action(self, request: "web.Request") -> "web.Response":
+        """POST /api/threads/{thread_id}/{action} — control action on thread."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        thread_id = request.match_info["thread_id"]
+        action = request.match_info["action"]
+        
+        # Get primary task ID from thread
+        thread_hub = self._ensure_thread_hub()
+        try:
+            thread_info = thread_hub.load_thread_timeline(thread_id)
+            thread = thread_info.get("thread", {})
+            primary_task_id = thread.get("primary_task_id")
+            if not primary_task_id:
+                return web.json_response(_openai_error("Thread has no primary task", code="no_primary_task"), status=404)
+            
+            # Forward to task action handler
+            # We need to modify request match_info to include task_id instead of thread_id
+            # For simplicity, we'll just call the corresponding task action methods
+            if action == "pause":
+                payload = await self.pause_managed_task(primary_task_id)
+            elif action == "resume":
+                payload = await self.resume_managed_task(primary_task_id)
+            elif action == "cancel":
+                payload = await self.cancel_managed_task(primary_task_id)
+            elif action == "request_approval":
+                try:
+                    body = await request.json()
+                except Exception:
+                    body = {}
+                payload = await self.request_approval_managed_task(primary_task_id, str(body.get("reason") or ""))
+            elif action == "approve":
+                payload = await self.approve_managed_task(primary_task_id)
+            elif action == "deny":
+                try:
+                    body = await request.json()
+                except Exception:
+                    body = {}
+                payload = await self.deny_managed_task(primary_task_id, str(body.get("reason") or ""))
+            elif action == "amend":
+                try:
+                    body = await request.json()
+                except Exception:
+                    body = {}
+                instruction = str(body.get("instruction") or "").strip()
+                if not instruction:
+                    return web.json_response(_openai_error("Missing 'instruction' field"), status=400)
+                payload = await self.amend_managed_task(primary_task_id, instruction)
+            elif action == "bind_weixin":
+                try:
+                    body = await request.json()
+                except Exception:
+                    body = {}
+                chat_id = str(body.get("chat_id") or "").strip()
+                if not chat_id:
+                    return web.json_response(_openai_error("Missing 'chat_id' field"), status=400)
+                payload = await self.bind_thread_to_weixin(
+                    thread_id,
+                    chat_id=chat_id,
+                    user_id=str(body.get("user_id") or "").strip(),
+                    chat_name=str(body.get("chat_name") or "").strip(),
+                )
+            else:
+                raise web.HTTPNotFound()
+            
+            return web.json_response(payload)
+        except ValueError as exc:
+            return web.json_response(_openai_error(str(exc), code="thread_not_found"), status=404)
 
     async def _handle_run_events(self, request: "web.Request") -> "web.StreamResponse":
         """GET /v1/runs/{run_id}/events — SSE stream of structured agent lifecycle events."""
@@ -2510,6 +3289,18 @@ class APIServerAdapter(BasePlatformAdapter):
             # Structured event streaming
             self._app.router.add_post("/v1/runs", self._handle_runs)
             self._app.router.add_get("/v1/runs/{run_id}/events", self._handle_run_events)
+            self._app.router.add_post("/v1/runs/{run_id}/interrupt", self._handle_interrupt_run)
+            # Shared task activity endpoints
+            self._app.router.add_get("/api/tasks", self._handle_list_tasks)
+            self._app.router.add_post("/api/tasks", self._handle_create_task)
+            self._app.router.add_get("/api/tasks/{task_id}", self._handle_get_task)
+            self._app.router.add_post("/api/tasks/{task_id}/{action}", self._handle_task_action)
+            # Thread endpoints
+            self._app.router.add_get("/api/threads", self._handle_list_threads)
+            self._app.router.add_post("/api/threads", self._handle_create_thread)
+            self._app.router.add_get("/api/threads/{thread_id}", self._handle_get_thread)
+            self._app.router.add_post("/api/threads/{thread_id}/messages", self._handle_thread_message)
+            self._app.router.add_post("/api/threads/{thread_id}/{action}", self._handle_thread_action)
             # Start background sweep to clean up orphaned (unconsumed) run streams
             sweep_task = asyncio.create_task(self._sweep_orphaned_runs())
             try:
@@ -2559,6 +3350,7 @@ class APIServerAdapter(BasePlatformAdapter):
             await self._runner.setup()
             self._site = web.TCPSite(self._runner, self._host, self._port)
             await self._site.start()
+            ThreadHub.register_dispatcher("weixin", self._dispatch_thread_event_to_weixin)
 
             self._mark_connected()
             if not self._api_key:
@@ -2582,6 +3374,7 @@ class APIServerAdapter(BasePlatformAdapter):
     async def disconnect(self) -> None:
         """Stop the aiohttp web server."""
         self._mark_disconnected()
+        ThreadHub.unregister_dispatcher("weixin", self._dispatch_thread_event_to_weixin)
         if self._site:
             await self._site.stop()
             self._site = None

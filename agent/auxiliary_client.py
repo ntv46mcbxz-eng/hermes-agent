@@ -1207,7 +1207,7 @@ def _try_anthropic() -> Tuple[Optional[Any], Optional[str]]:
         pass
 
     from agent.anthropic_adapter import _is_oauth_token
-    is_oauth = _is_oauth_token(token)
+    is_oauth = _is_oauth_token(token) or not token.startswith("sk-ant-api")
     model = _API_KEY_PROVIDER_AUX_MODELS.get("anthropic", "claude-haiku-4-5-20251001")
     logger.debug("Auxiliary client: Anthropic native (%s) at %s (oauth=%s)", model, base_url, is_oauth)
     try:
@@ -2076,6 +2076,12 @@ def resolve_vision_provider_client(
     if client is None:
         return requested, None, None
     return requested, client, final_model
+
+
+def get_vision_auxiliary_client() -> Tuple[Optional[Any], Optional[str]]:
+    """Backward-compatible helper returning the auto-selected vision client."""
+    _provider, client, model = resolve_vision_provider_client("auto")
+    return client, model
 
 
 def get_auxiliary_extra_body() -> dict:

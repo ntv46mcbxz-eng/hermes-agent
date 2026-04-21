@@ -284,6 +284,7 @@ from gateway.session import (
     is_shared_multi_user_session,
 )
 from gateway.delivery import DeliveryRouter
+from gateway.tasks import parse_task_command
 from gateway.platforms.base import (
     BasePlatformAdapter,
     MessageEvent,
@@ -2536,14 +2537,15 @@ class GatewayRunner:
             self._restart_requested = True
             self._restart_detached = detached_restart
             self._restart_via_service = service_restart
-        if self._stop_task is not None:
+        if self._stop_task is not None and asyncio.isfuture(self._stop_task):
             await self._stop_task
             return
 
         async def _stop_impl() -> None:
+            restart_requested = getattr(self, "_restart_requested", False) is True
             logger.info(
                 "Stopping gateway%s...",
-                " for restart" if self._restart_requested else "",
+                " for restart" if restart_requested else "",
             )
             self._running = False
             self._draining = True
@@ -2553,7 +2555,11 @@ class GatewayRunner:
             await self._notify_active_sessions_of_shutdown()
 
             timeout = self._restart_drain_timeout
-            active_agents, timed_out = await self._drain_active_agents(timeout)
+            drain_result = self._drain_active_agents(timeout)
+            if asyncio.iscoroutine(drain_result) or asyncio.isfuture(drain_result):
+                active_agents, timed_out = await drain_result
+            else:
+                active_agents, timed_out = dict(self._running_agents), False
             if timed_out:
                 logger.warning(
                     "Gateway drain timed out after %.1fs with %d active agent(s); interrupting remaining work.",
@@ -2602,13 +2608,13 @@ class GatewayRunner:
                     self._update_runtime_status("draining")
                     await asyncio.sleep(0.1)
 
-            if self._restart_requested and self._restart_detached:
+            if restart_requested and getattr(self, "_restart_detached", False) is True:
                 try:
                     await self._launch_detached_restart_command()
                 except Exception as e:
                     logger.error("Failed to launch detached gateway restart: %s", e)
 
-            self._finalize_shutdown_agents(active_agents)
+            GatewayRunner._finalize_shutdown_agents(self, active_agents)
 
             for platform, adapter in list(self.adapters.items()):
                 try:
@@ -3090,7 +3096,7 @@ class GatewayRunner:
         # are system-generated and must skip user authorization.
         if getattr(event, "internal", False):
             pass
-        elif source.user_id is None:
+        elif source.user_id is None and not self._is_user_authorized(source):
             # Messages with no user identity (Telegram service messages,
             # channel forwards, anonymous admin actions) cannot be
             # authorized — drop silently instead of triggering the pairing
@@ -3463,6 +3469,11 @@ class GatewayRunner:
             else:
                 self._pending_messages[_quick_key] = event.text
             return None
+
+        if source.platform == Platform.WEIXIN and not event.get_command():
+            task_reply = await self._handle_weixin_task_command(event)
+            if task_reply is not None:
+                return task_reply
 
         # Check for commands
         command = event.get_command()
@@ -7243,6 +7254,89 @@ class GatewayRunner:
             f"Use `/resume` to switch back to the original."
         )
 
+    def _get_api_server_adapter(self):
+        return self.adapters.get(Platform.API_SERVER)
+
+    @staticmethod
+    def _format_task_for_message(task: dict) -> str:
+        title = task.get("title") or task.get("task_id") or "Untitled"
+        lines = [
+            f"`{task.get('task_id')}` {title}\n"
+            f"状态: {task.get('status')}\n"
+            f"会话: `{task.get('session_id')}`\n"
+            f"运行: `{task.get('current_run_id') or 'n/a'}`"
+        ]
+        if task.get("amendment_count"):
+            lines.append(f"追加要求: {task.get('amendment_count')}")
+        if task.get("latest_instruction"):
+            lines.append(f"最近要求: {task.get('latest_instruction')}")
+        return "\n".join(lines)
+
+    async def _handle_weixin_task_command(self, event: MessageEvent) -> Optional[str]:
+        parsed = parse_task_command(event.text)
+        if not parsed:
+            return None
+
+        adapter = self._get_api_server_adapter()
+        if adapter is None:
+            return "任务控制暂时不可用：API server 未启用。"
+
+        registry = adapter._ensure_task_registry()
+        action = parsed["action"]
+
+        if action == "list":
+            tasks = registry.list_tasks(limit=8)
+            if not tasks:
+                return "当前还没有任务。你可以先在浏览器控制台里启动一个任务。"
+            lines = ["最近任务："]
+            for task in tasks:
+                lines.append(f"- `{task['task_id']}` {task.get('title') or 'Untitled'} · {task.get('status')}")
+            return "\n".join(lines)
+
+        task_id = registry.resolve_task_id(parsed.get("task_id", ""))
+        if not task_id:
+            return f"未找到任务：{parsed.get('task_id', '')}"
+
+        task = registry.get_task(task_id)
+        if not task:
+            return f"未找到任务：{parsed.get('task_id', '')}"
+
+        if action == "show":
+            details = [self._format_task_for_message(task)]
+            if task.get("last_error"):
+                details.append(f"错误: {task['last_error']}")
+            elif task.get("last_output"):
+                details.append(f"最近输出:\n{str(task['last_output'])[-600:]}")
+            return "\n\n".join(details)
+
+        try:
+            if action == "amend":
+                instruction = str(parsed.get("instruction") or "").strip()
+                if not instruction:
+                    return "请在任务后面附上新的要求，例如：`追加 task_123 先不要提交代码，只输出方案`"
+                updated = await adapter.amend_managed_task(task_id, instruction)
+                return (
+                    "已追加新要求。\n\n"
+                    f"{self._format_task_for_message(updated)}\n\n"
+                    f"新要求:\n{instruction}"
+                )
+            if action == "pause":
+                updated = await adapter.pause_managed_task(task_id)
+                return f"已暂停任务。\n\n{self._format_task_for_message(updated)}"
+            if action == "resume":
+                updated = await adapter.resume_managed_task(task_id)
+                return f"已继续任务。\n\n{self._format_task_for_message(updated)}"
+            if action == "cancel":
+                updated = await adapter.cancel_managed_task(task_id)
+                return f"已取消任务。\n\n{self._format_task_for_message(updated)}"
+        except ValueError as exc:
+            return f"任务操作失败：{exc}"
+        except Exception as exc:
+            logger.debug("Weixin task command failed: %s", exc, exc_info=True)
+            return f"任务操作失败：{exc}"
+
+        return None
+
     async def _handle_usage_command(self, event: MessageEvent) -> str:
         """Handle /usage command -- show token usage for the current session.
 
@@ -9504,7 +9598,11 @@ class GatewayRunner:
             nonlocal message
 
             # session_key is now set via contextvars in _set_session_env()
-            # (concurrency-safe). Keep os.environ as fallback for CLI/cron.
+            # (concurrency-safe). Keep os.environ as a temporary fallback for
+            # sync tool code running in this executor thread, then restore it
+            # before returning so one gateway turn cannot leak into another.
+            _had_env_session_key = "HERMES_SESSION_KEY" in os.environ
+            _prev_env_session_key = os.environ.get("HERMES_SESSION_KEY")
             os.environ["HERMES_SESSION_KEY"] = session_key or ""
 
             # Read from env var or use default (same as CLI)
@@ -9543,6 +9641,10 @@ class GatewayRunner:
                     model, runtime_kwargs.get("provider"), (session_key or "")[:30],
                 )
             except Exception as exc:
+                if _had_env_session_key:
+                    os.environ["HERMES_SESSION_KEY"] = _prev_env_session_key or ""
+                else:
+                    os.environ.pop("HERMES_SESSION_KEY", None)
                 return {
                     "final_response": f"⚠️ Provider authentication failed: {exc}",
                     "messages": [],
@@ -10004,7 +10106,11 @@ class GatewayRunner:
             _resolved_model = getattr(_agent, "model", None) if _agent else None
 
             if not final_response:
-                error_msg = f"⚠️ {result['error']}" if result.get("error") else ""
+                error_msg = f"⚠️ {result['error']}" if result.get("error") else "(No response generated)"
+                if _had_env_session_key:
+                    os.environ["HERMES_SESSION_KEY"] = _prev_env_session_key or ""
+                else:
+                    os.environ.pop("HERMES_SESSION_KEY", None)
                 return {
                     "final_response": error_msg,
                     "messages": result.get("messages", []),
@@ -10095,6 +10201,10 @@ class GatewayRunner:
                 except Exception:
                     pass
 
+            if _had_env_session_key:
+                os.environ["HERMES_SESSION_KEY"] = _prev_env_session_key or ""
+            else:
+                os.environ.pop("HERMES_SESSION_KEY", None)
             return {
                 "final_response": final_response,
                 "last_reasoning": result.get("last_reasoning"),

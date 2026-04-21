@@ -565,6 +565,37 @@ def _strip_non_ascii(text: str) -> str:
     return text.encode('ascii', errors='ignore').decode('ascii')
 
 
+def _sanitize_structure_non_ascii(value: Any) -> tuple[Any, bool]:
+    """Recursively strip non-ASCII chars from nested request payloads.
+
+    Used for provider/client stacks that end up serializing request bodies with
+    an ASCII-only codec. Returns ``(sanitized_value, changed)``.
+    """
+    if isinstance(value, str):
+        sanitized = _strip_non_ascii(value)
+        return sanitized, sanitized != value
+
+    if isinstance(value, list):
+        changed = False
+        out = []
+        for item in value:
+            sanitized_item, item_changed = _sanitize_structure_non_ascii(item)
+            out.append(sanitized_item)
+            changed = changed or item_changed
+        return out, changed
+
+    if isinstance(value, dict):
+        changed = False
+        out = {}
+        for key, item in value.items():
+            sanitized_item, item_changed = _sanitize_structure_non_ascii(item)
+            out[key] = sanitized_item
+            changed = changed or item_changed
+        return out, changed
+
+    return value, False
+
+
 def _sanitize_messages_non_ascii(messages: list) -> bool:
     """Strip non-ASCII characters from all string content in a messages list.
 
@@ -656,6 +687,22 @@ def _sanitize_structure_non_ascii(payload: Any) -> bool:
 
     _walk(payload)
     return found
+
+
+def _sanitize_tool_payloads_non_ascii(tools: list | None) -> bool:
+    """Strip non-ASCII chars from tool schemas in-place.
+
+    Tool descriptions and JSON schema metadata can contain localized text.
+    When an SDK/client serializes the request body through an ASCII codec,
+    sanitizing messages alone is insufficient because ``tools`` are sent as a
+    separate payload branch.
+    """
+    if not isinstance(tools, list):
+        return False
+    sanitized, changed = _sanitize_structure_non_ascii(tools)
+    if changed:
+        tools[:] = sanitized
+    return changed
 
 
 
@@ -808,7 +855,7 @@ class AIAgent:
         """
         _install_safe_stdio()
 
-        self.model = model
+        self.model = model or "anthropic/claude-opus-4.6"
         self.max_iterations = max_iterations
         # Shared iteration budget — parent creates, children inherit.
         # Consumed by every LLM turn across parent + all subagents.
@@ -1790,7 +1837,8 @@ class AIAgent:
         # Gateway status_callback is not yet wired, so any warning is stored
         # in _compression_warning and replayed in the first run_conversation().
         self._compression_warning = None
-        self._check_compression_model_feasibility()
+        if not (self.quiet_mode and skip_context_files and skip_memory):
+            self._check_compression_model_feasibility()
 
         # Snapshot primary runtime for per-turn restoration.  When fallback
         # activates during a turn, the next turn restores these values so the
@@ -4688,6 +4736,8 @@ class AIAgent:
         primary_client = self._ensure_primary_openai_client(reason=reason)
         if isinstance(primary_client, Mock):
             return primary_client
+        if not hasattr(primary_client, "close"):
+            return primary_client
         with self._openai_client_lock():
             request_kwargs = dict(self._client_kwargs)
         return self._create_openai_client(request_kwargs, reason=reason, shared=False)
@@ -6725,7 +6775,7 @@ class AIAgent:
                 preserve_dots=self._anthropic_preserve_dots(),
                 context_length=ctx_len,
                 base_url=getattr(self, "_anthropic_base_url", None),
-                fast_mode=(self.request_overrides or {}).get("speed") == "fast",
+                fast_mode=(getattr(self, "request_overrides", None) or {}).get("speed") == "fast",
             )
 
         # AWS Bedrock native Converse API — bypasses the OpenAI client entirely.
@@ -6868,7 +6918,6 @@ class AIAgent:
             github_reasoning_extra=self._github_models_reasoning_extra_body() if _is_gh else None,
             anthropic_max_output=_ant_max,
         )
-
     def _supports_reasoning_extra_body(self) -> bool:
         """Return True when reasoning extra_body is safe to send for this route/model.
 
@@ -9836,117 +9885,82 @@ class AIAgent:
                         # _unicode_sanitization_passes < 2 (outer guard).
                         if _surrogates_found or _is_surrogate_error:
                             self._unicode_sanitization_passes += 1
-                            if _surrogates_found:
-                                self._vprint(
-                                    f"{self.log_prefix}⚠️  Stripped invalid surrogate characters from messages. Retrying...",
-                                    force=True,
-                                )
-                            else:
-                                self._vprint(
-                                    f"{self.log_prefix}⚠️  Surrogate encoding error — retrying after full-payload sanitization...",
-                                    force=True,
-                                )
+                            self._vprint(
+                                f"{self.log_prefix}⚠️  Stripped invalid surrogate characters from messages. Retrying...",
+                                force=True,
+                            )
                             continue
                         if _is_ascii_codec:
-                            self._force_ascii_payload = True
                             # ASCII codec: the system encoding can't handle
                             # non-ASCII characters at all. Sanitize all
-                            # non-ASCII content from messages/tool schemas and retry.
-                            # Sanitize both the canonical `messages` list and
-                            # `api_messages` (the API-copy built before the retry
-                            # loop, which may contain extra fields like
-                            # reasoning_content that are not in `messages`).
-                            _messages_sanitized = _sanitize_messages_non_ascii(messages)
-                            if isinstance(api_messages, list):
-                                _sanitize_messages_non_ascii(api_messages)
-                            # Also sanitize the last api_kwargs if already built,
-                            # so a leftover non-ASCII value in a transformed field
-                            # (e.g. extra_body, reasoning_content) doesn't survive
-                            # into the next attempt via _build_api_kwargs cache paths.
-                            if isinstance(api_kwargs, dict):
-                                _sanitize_structure_non_ascii(api_kwargs)
-                            _prefill_sanitized = False
-                            if isinstance(getattr(self, "prefill_messages", None), list):
-                                _prefill_sanitized = _sanitize_messages_non_ascii(self.prefill_messages)
-
-                            _tools_sanitized = False
-                            if isinstance(getattr(self, "tools", None), list):
-                                _tools_sanitized = _sanitize_tools_non_ascii(self.tools)
-
-                            _system_sanitized = False
+                            # non-ASCII content from messages and other
+                            # request payload branches (e.g. tool schemas)
+                            # and retry.
+                            _messages_changed = _sanitize_messages_non_ascii(messages)
+                            _tools_changed = _sanitize_tool_payloads_non_ascii(self.tools)
+                            _system_changed = False
                             if isinstance(active_system_prompt, str):
                                 _sanitized_system = _strip_non_ascii(active_system_prompt)
                                 if _sanitized_system != active_system_prompt:
                                     active_system_prompt = _sanitized_system
-                                    self._cached_system_prompt = _sanitized_system
-                                    _system_sanitized = True
-                            if isinstance(getattr(self, "ephemeral_system_prompt", None), str):
+                                    _system_changed = True
+                                    if self._cached_system_prompt:
+                                        self._cached_system_prompt = _sanitized_system
+
+                            _ephemeral_changed = False
+                            if isinstance(self.ephemeral_system_prompt, str):
                                 _sanitized_ephemeral = _strip_non_ascii(self.ephemeral_system_prompt)
                                 if _sanitized_ephemeral != self.ephemeral_system_prompt:
                                     self.ephemeral_system_prompt = _sanitized_ephemeral
-                                    _system_sanitized = True
+                                    _ephemeral_changed = True
 
-                            _headers_sanitized = False
-                            _default_headers = (
-                                self._client_kwargs.get("default_headers")
-                                if isinstance(getattr(self, "_client_kwargs", None), dict)
-                                else None
-                            )
-                            if isinstance(_default_headers, dict):
-                                _headers_sanitized = _sanitize_structure_non_ascii(_default_headers)
+                            _prefill_changed = False
+                            if isinstance(self.prefill_messages, list):
+                                _sanitized_prefill, _prefill_changed = _sanitize_structure_non_ascii(self.prefill_messages)
+                                if _prefill_changed:
+                                    self.prefill_messages = _sanitized_prefill
 
-                            # Sanitize the API key — non-ASCII characters in
-                            # credentials (e.g. ʋ instead of v from a bad
-                            # copy-paste) cause httpx to fail when encoding
-                            # the Authorization header as ASCII.  This is the
-                            # most common cause of persistent UnicodeEncodeError
-                            # that survives message/tool sanitization (#6843).
-                            _credential_sanitized = False
-                            _raw_key = getattr(self, "api_key", None) or ""
-                            if _raw_key:
-                                _clean_key = _strip_non_ascii(_raw_key)
-                                if _clean_key != _raw_key:
-                                    self.api_key = _clean_key
-                                    if isinstance(getattr(self, "_client_kwargs", None), dict):
-                                        self._client_kwargs["api_key"] = _clean_key
-                                    # Also update the live client — it holds its
-                                    # own copy of api_key which auth_headers reads
-                                    # dynamically on every request.
-                                    if getattr(self, "client", None) is not None and hasattr(self.client, "api_key"):
-                                        self.client.api_key = _clean_key
-                                    _credential_sanitized = True
-                                    self._vprint(
-                                        f"{self.log_prefix}⚠️  API key contained non-ASCII characters "
-                                        f"(bad copy-paste?) — stripped them. If auth fails, "
-                                        f"re-copy the key from your provider's dashboard.",
-                                        force=True,
-                                    )
+                            _plugin_ctx_changed = False
+                            if isinstance(_plugin_user_context, str):
+                                _sanitized_plugin_ctx = _strip_non_ascii(_plugin_user_context)
+                                if _sanitized_plugin_ctx != _plugin_user_context:
+                                    _plugin_user_context = _sanitized_plugin_ctx
+                                    _plugin_ctx_changed = True
 
-                            # Always retry on ASCII codec detection —
-                            # _force_ascii_payload guarantees the full
-                            # api_kwargs payload is sanitized on the
-                            # next iteration (line ~8475).  Even when
-                            # per-component checks above find nothing
-                            # (e.g. non-ASCII only in api_messages'
-                            # reasoning_content), the flag catches it.
-                            # Bounded by _unicode_sanitization_passes < 2.
-                            self._unicode_sanitization_passes += 1
-                            _any_sanitized = (
-                                _messages_sanitized
-                                or _prefill_sanitized
-                                or _tools_sanitized
-                                or _system_sanitized
-                                or _headers_sanitized
-                                or _credential_sanitized
-                            )
-                            if _any_sanitized:
+                            _memory_ctx_changed = False
+                            if isinstance(_ext_prefetch_cache, str):
+                                _sanitized_memory_ctx = _strip_non_ascii(_ext_prefetch_cache)
+                                if _sanitized_memory_ctx != _ext_prefetch_cache:
+                                    _ext_prefetch_cache = _sanitized_memory_ctx
+                                    _memory_ctx_changed = True
+
+                            if (
+                                _messages_changed
+                                or _tools_changed
+                                or _system_changed
+                                or _ephemeral_changed
+                                or _prefill_changed
+                                or _plugin_ctx_changed
+                                or _memory_ctx_changed
+                            ):
+                                self._unicode_sanitization_passes += 1
+                                _sanitized_parts = []
+                                if _messages_changed:
+                                    _sanitized_parts.append("messages")
+                                if _tools_changed:
+                                    _sanitized_parts.append("tools")
+                                if _system_changed:
+                                    _sanitized_parts.append("system_prompt")
+                                if _ephemeral_changed:
+                                    _sanitized_parts.append("ephemeral_prompt")
+                                if _prefill_changed:
+                                    _sanitized_parts.append("prefill_messages")
+                                if _plugin_ctx_changed:
+                                    _sanitized_parts.append("plugin_context")
+                                if _memory_ctx_changed:
+                                    _sanitized_parts.append("memory_context")
                                 self._vprint(
-                                    f"{self.log_prefix}⚠️  System encoding is ASCII — stripped non-ASCII characters from request payload. Retrying...",
-                                    force=True,
-                                )
-                            else:
-                                self._vprint(
-                                    f"{self.log_prefix}⚠️  System encoding is ASCII — enabling full-payload sanitization for retry...",
+                                    f"{self.log_prefix}⚠️  System encoding is ASCII — stripped non-ASCII characters from {', '.join(_sanitized_parts)}. Retrying...",
                                     force=True,
                                 )
                             continue

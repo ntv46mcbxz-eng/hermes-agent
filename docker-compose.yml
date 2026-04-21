@@ -1,0 +1,79 @@
+services:
+  hermes:
+    build:
+      context: .
+      dockerfile: Dockerfile.mvp
+      target: runtime
+    container_name: hermes-agent
+    restart: unless-stopped
+    shm_size: "1gb"
+    env_file:
+      - ./deploy/hermes/.env
+    environment:
+      HERMES_HOME: /opt/data
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - hermes_data:/opt/data
+      - ./deploy/hermes/seed:/opt/bootstrap-seed:ro
+      - /Users/achirs/industry-research-workflow:/opt/research/industry-research-workflow
+      - /Users/achirs/industry-research-workflow/hermes-skills:/opt/external-skills/industry-research-workflow:ro
+    expose:
+      - "8642"
+    command: ["gateway"]
+
+  hermes-test:
+    build:
+      context: .
+      dockerfile: Dockerfile.mvp
+      target: test
+    profiles:
+      - test
+    environment:
+      HERMES_HOME: /tmp/hermes-test-home
+      PYTHONUNBUFFERED: "1"
+      OPENROUTER_API_KEY: ""
+      OPENAI_API_KEY: ""
+      NOUS_API_KEY: ""
+      ANTHROPIC_API_KEY: ""
+      DASHSCOPE_API_KEY: ""
+      TAVILY_API_KEY: ""
+      API_SERVER_KEY: ""
+      HERMES_IGNORE_DOCKER_AUDIO_GUARD: "1"
+      TIRITH_ENABLED: "false"
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: hermes-open-webui
+    depends_on:
+      - hermes
+    environment:
+      OPENAI_API_BASE_URL: http://hermes:8642/v1
+      OPENAI_API_KEY: 81EXgjFzXkM9kN1Y1LG84JLwmU0cx7oPS9elBSXlq10
+    ports:
+      - "127.0.0.1:3000:8080"
+    volumes:
+      - open_webui_data:/app/backend/data
+    restart: unless-stopped
+
+  console:
+    build:
+      context: .
+      dockerfile: Dockerfile.console
+    container_name: hermes-console
+    depends_on:
+      - hermes
+    environment:
+      HERMES_API_BASE_URL: http://hermes:8642
+      HERMES_API_KEY: 81EXgjFzXkM9kN1Y1LG84JLwmU0cx7oPS9elBSXlq10
+      HERMES_DATA_DIR: /opt/data
+      CONSOLE_PORT: "3001"
+    ports:
+      - "127.0.0.1:3001:3001"
+    volumes:
+      - hermes_data:/opt/data:ro
+      - /Users/achirs/industry-research-workflow:/opt/research/industry-research-workflow:ro
+    restart: unless-stopped
+
+volumes:
+  hermes_data:
+  open_webui_data:

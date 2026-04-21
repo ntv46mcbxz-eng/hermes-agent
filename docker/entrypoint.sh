@@ -4,6 +4,9 @@ set -e
 
 HERMES_HOME="${HERMES_HOME:-/opt/data}"
 INSTALL_DIR="/opt/hermes"
+BOOTSTRAP_SEED_DIR="/opt/bootstrap-seed"
+export HERMES_HOME
+export INSTALL_DIR
 
 # --- Privilege dropping via gosu ---
 # When started as root (the default for Docker, or fakeroot in rootless Podman),
@@ -46,7 +49,21 @@ source "${INSTALL_DIR}/.venv/bin/activate"
 # The "home/" subdirectory is a per-profile HOME for subprocesses (git,
 # ssh, gh, npm …).  Without it those tools write to /root which is
 # ephemeral and shared across profiles.  See issue #4426.
-mkdir -p "$HERMES_HOME"/{cron,sessions,logs,hooks,memories,skills,skins,plans,workspace,home}
+mkdir -p "$HERMES_HOME"/{cron,sessions,logs,hooks,memories,skills,skins,plans,workspace,home,pairing}
+
+copy_seed_if_missing() {
+    local src="$1"
+    local dest="$2"
+    if [ -f "$src" ] && [ ! -f "$dest" ]; then
+        cp "$src" "$dest"
+    fi
+}
+
+# Prefer explicit bootstrap seed files when present.
+copy_seed_if_missing "$BOOTSTRAP_SEED_DIR/.env" "$HERMES_HOME/.env"
+copy_seed_if_missing "$BOOTSTRAP_SEED_DIR/config.yaml" "$HERMES_HOME/config.yaml"
+copy_seed_if_missing "$BOOTSTRAP_SEED_DIR/SOUL.md" "$HERMES_HOME/SOUL.md"
+copy_seed_if_missing "$BOOTSTRAP_SEED_DIR/auth.json" "$HERMES_HOME/auth.json"
 
 # .env
 if [ ! -f "$HERMES_HOME/.env" ]; then
@@ -66,6 +83,11 @@ fi
 # Sync bundled skills (manifest-based so user edits are preserved)
 if [ -d "$INSTALL_DIR/skills" ]; then
     python3 "$INSTALL_DIR/tools/skills_sync.py"
+fi
+
+# Seed deployment-specific skill governance scaffolding into the persistent volume.
+if [ -x "$INSTALL_DIR/deploy/hermes/bootstrap-skills.sh" ]; then
+    "$INSTALL_DIR/deploy/hermes/bootstrap-skills.sh"
 fi
 
 exec hermes "$@"

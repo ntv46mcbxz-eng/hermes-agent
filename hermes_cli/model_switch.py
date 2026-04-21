@@ -971,7 +971,7 @@ def list_authenticated_providers(
             "is_user_defined": False,
             "models": top,
             "total_models": total,
-            "source": "hermes",
+            "source": "built-in",
         })
         seen_slugs.add(pid.lower())
         seen_slugs.add(hermes_slug.lower())

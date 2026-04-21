@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hermes 统一线程控制台</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="hero">
+        <div>
+          <p class="eyebrow">Hermes Unified Thread Hub</p>
+          <h1>浏览器与微信共用的任务线程工作区</h1>
+          <p class="subtitle">左侧选线程，中间看共享消息流，右侧直接控制同一个任务。</p>
+        </div>
+        <div class="hero-actions">
+          <button id="refresh-all" class="button primary">刷新全部</button>
+        </div>
+      </header>
+
+      <section class="top-strip">
+        <article class="card">
+          <h2>总览</h2>
+          <div id="overview-stats" class="stats"></div>
+        </article>
+        <article class="card">
+          <div class="card-header">
+            <h2>微信入口</h2>
+            <button id="refresh-weixin" class="button">刷新</button>
+          </div>
+          <div id="weixin" class="stack"></div>
+        </article>
+      </section>
+
+      <section class="workspace">
+        <aside class="workspace-pane pane-threads">
+          <article class="card pane-card">
+            <div class="card-header">
+              <div>
+                <h2>线程列表</h2>
+                <p class="muted small-copy">共享浏览器与微信任务对话</p>
+              </div>
+              <button id="refresh-threads" class="button">刷新</button>
+            </div>
+
+            <form id="thread-form" class="stack">
+              <input id="thread-title" class="text-input" type="text" placeholder="线程标题（可选）" />
+              <textarea id="thread-prompt" class="text-area compact-area" placeholder="输入任务目标，创建一个新的共享线程"></textarea>
+              <label class="checkbox-row">
+                <input id="thread-notify-weixin" type="checkbox" />
+                <span>同步更新到微信</span>
+              </label>
+              <button type="submit" class="button primary">创建线程</button>
+            </form>
+            <p id="thread-feedback" class="muted">创建后会生成同一个线程与主任务，浏览器和微信都围绕它继续。</p>
+
+            <div id="thread-list" class="thread-list"></div>
+          </article>
+        </aside>
+
+        <section class="workspace-pane pane-conversation">
+          <article class="card pane-card conversation-card">
+            <div class="card-header">
+              <div>
+                <h2 id="conversation-title">共享消息流</h2>
+                <p id="conversation-subtitle" class="muted small-copy">选择左侧线程后，在这里查看浏览器、微信、Hermes 的同一条时间线。</p>
+              </div>
+              <button id="refresh-thread" class="button">刷新线程</button>
+            </div>
+
+            <div id="thread-meta-bar" class="meta-bar muted">当前还没有选中线程。</div>
+
+            <div id="thread-timeline" class="timeline-empty">
+              选择一个线程后，消息、生命周期事件和审批状态都会显示在这里。
+            </div>
+
+            <form id="thread-message-form" class="composer">
+              <input id="thread-message-input" class="text-input" type="text" placeholder="给当前线程追加新消息或新要求" />
+              <button type="submit" class="button primary">发送到线程</button>
+            </form>
+            <p id="thread-message-feedback" class="muted">浏览器里发送的新消息会进入同一个任务线程，微信侧也可以继续接管。</p>
+          </article>
+        </section>
+
+        <aside class="workspace-pane pane-control">
+          <article class="card pane-card">
+            <div class="card-header">
+              <div>
+                <h2>任务控制</h2>
+                <p class="muted small-copy">当前线程的主任务状态、控制和审批</p>
+              </div>
+              <button id="refresh-task-panel" class="button">刷新</button>
+            </div>
+
+            <div id="task-summary" class="stack">
+              <p class="detail-hint">还没有选中线程，右侧控制面板暂不可用。</p>
+            </div>
+
+            <div class="control-group">
+              <h3>任务动作</h3>
+              <div class="actions wide-actions">
+                <button class="button" data-thread-action="pause">暂停</button>
+                <button class="button" data-thread-action="resume">继续</button>
+                <button class="button" data-thread-action="cancel">取消</button>
+              </div>
+            </div>
+
+            <div class="control-group">
+              <h3>微信绑定</h3>
+              <button id="bind-weixin-session" class="button">绑定当前微信会话</button>
+              <p id="bind-weixin-feedback" class="muted">会把当前线程绑定到最近活跃的微信会话。</p>
+            </div>
+
+            <form id="task-amend-form" class="stack">
+              <h3>追加要求</h3>
+              <textarea id="task-amend-instruction" class="text-area compact-area" placeholder="给当前线程对应的任务追加新要求"></textarea>
+              <button type="submit" class="button">提交新要求</button>
+            </form>
+            <p id="task-amend-feedback" class="muted">这会继续同一个任务，不会新开线程。</p>
+
+            <form id="approval-request-form" class="stack">
+              <h3>审批控制</h3>
+              <input id="approval-reason" class="text-input" type="text" placeholder="审批原因（请求审批时可选）" />
+              <div class="actions wide-actions">
+                <button type="submit" class="button" data-approval-action="request_approval">请求审批</button>
+                <button type="button" class="button" data-approval-action="approve">批准</button>
+                <button type="button" class="button" data-approval-action="deny">拒绝</button>
+              </div>
+            </form>
+            <p id="approval-feedback" class="muted">同一个审批状态会同时反映在浏览器线程和微信线程里。</p>
+          </article>
+        </aside>
+      </section>
+
+      <section class="bottom-grid">
+        <article class="card">
+          <div class="card-header">
+            <h2>定时任务</h2>
+            <button id="refresh-jobs" class="button">刷新</button>
+          </div>
+          <div id="jobs" class="stack"></div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <h2>技能泳道</h2>
+            <button id="refresh-skills" class="button">刷新</button>
+          </div>
+          <div id="skills" class="stack"></div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <h2>日志</h2>
+            <select id="log-selector"></select>
+          </div>
+          <pre id="log-content" class="log-viewer">选择一个日志文件来预览内容。</pre>
+        </article>
+      </section>
+    </main>
+    <script src="/static/app.js" defer></script>
+  </body>
+</html>

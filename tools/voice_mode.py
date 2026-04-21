@@ -259,6 +259,10 @@ class TermuxAudioRecorder:
         return self._recording
 
     @property
+    def is_recording(self) -> bool:
+        return self._recording
+
+    @property
     def elapsed_seconds(self) -> float:
         if not self._recording:
             return 0.0
@@ -413,6 +417,10 @@ class AudioRecorder:
         self._current_rms: int = 0
 
     # -- public properties ---------------------------------------------------
+
+    @property
+    def is_recording(self) -> bool:
+        return self._recording
 
     @property
     def elapsed_seconds(self) -> float:

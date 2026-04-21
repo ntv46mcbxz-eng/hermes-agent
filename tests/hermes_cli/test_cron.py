@@ -105,3 +105,62 @@ class TestCronCommandLifecycle:
         assert len(jobs) == 1
         assert jobs[0]["skills"] == ["blogwatcher", "maps"]
         assert jobs[0]["name"] == "Skill combo"
+
+    def test_create_with_runtime_overrides(self, tmp_cron_dir, capsys):
+        cron_command(
+            Namespace(
+                cron_command="create",
+                schedule="every 1h",
+                prompt="Use a pinned runtime",
+                name="Pinned runtime",
+                deliver=None,
+                repeat=None,
+                skill=None,
+                skills=None,
+                model="qwen3.6-plus",
+                provider="alibaba",
+                base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1/",
+                script=None,
+            )
+        )
+
+        out = capsys.readouterr().out
+        assert "Created job" in out
+
+        jobs = list_jobs()
+        assert len(jobs) == 1
+        assert jobs[0]["model"] == "qwen3.6-plus"
+        assert jobs[0]["provider"] == "alibaba"
+        assert jobs[0]["base_url"] == "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+
+    def test_edit_can_update_runtime_overrides(self, tmp_cron_dir, capsys):
+        job = create_job(prompt="Check server status", schedule="every 1h")
+
+        cron_command(
+            Namespace(
+                cron_command="edit",
+                job_id=job["id"],
+                schedule=None,
+                prompt=None,
+                name=None,
+                deliver=None,
+                repeat=None,
+                skill=None,
+                skills=None,
+                add_skills=None,
+                remove_skills=None,
+                clear_skills=False,
+                model="qwen3.6-plus",
+                provider="alibaba",
+                base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1/",
+                script=None,
+            )
+        )
+
+        updated = get_job(job["id"])
+        assert updated["model"] == "qwen3.6-plus"
+        assert updated["provider"] == "alibaba"
+        assert updated["base_url"] == "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+
+        out = capsys.readouterr().out
+        assert "Updated job" in out

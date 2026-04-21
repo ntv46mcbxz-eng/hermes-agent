@@ -50,6 +50,8 @@ skills/.hub/
 ignored/
 .worktrees/
 environments/benchmarks/evals/
+deploy/hermes/seed/
+deploy/hermes/*.tgz
 
 # Web UI build output
 hermes_cli/web_dist/

@@ -1098,7 +1098,10 @@ class MatrixAdapter(BasePlatformAdapter):
         """Continuously sync with the homeserver."""
         client = self._client
         # Resume from the token stored during the initial sync.
-        next_batch = await client.sync_store.get_next_batch()
+        next_batch_result = client.sync_store.get_next_batch()
+        if asyncio.iscoroutine(next_batch_result):
+            next_batch_result = await next_batch_result
+        next_batch = next_batch_result
         while not self._closing:
             try:
                 sync_data = await client.sync(
@@ -1117,7 +1120,6 @@ class MatrixAdapter(BasePlatformAdapter):
                             _sync_msg,
                         )
                         return
-
                 if isinstance(sync_data, dict):
                     # Update joined rooms from sync response.
                     rooms_join = sync_data.get("rooms", {}).get("join", {})
@@ -1140,6 +1142,9 @@ class MatrixAdapter(BasePlatformAdapter):
                     except Exception as exc:
                         logger.warning("Matrix: sync event dispatch error: %s", exc)
 
+                # Retry any buffered undecrypted events.
+                if getattr(self, "_pending_megolm", None):
+                    await self._retry_pending_decryptions()
             except asyncio.CancelledError:
                 return
             except Exception as exc:

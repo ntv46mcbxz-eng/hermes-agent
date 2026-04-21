@@ -240,6 +240,23 @@ class TestAdapterInit:
             "http://127.0.0.1:3000",
         )
 
+    def test_resolve_weixin_target_falls_back_to_hermes_env_file(self, tmp_path, monkeypatch):
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        (hermes_home / ".env").write_text(
+            "WEIXIN_HOME_CHANNEL=wx-home\nWEIXIN_HOME_CHANNEL_NAME=Hermes Home\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        adapter = APIServerAdapter(PlatformConfig(enabled=True))
+
+        chat_id, chat_name = adapter._resolve_weixin_target(
+            {"notify_weixin": True, "weixin_chat_id": "", "weixin_chat_name": ""}
+        )
+
+        assert chat_id == "wx-home"
+        assert chat_name == "Hermes Home"
+
 
 # ---------------------------------------------------------------------------
 # Auth checking
@@ -318,6 +335,11 @@ def _create_app(adapter: APIServerAdapter) -> web.Application:
     app.router.add_post("/v1/responses", adapter._handle_responses)
     app.router.add_get("/v1/responses/{response_id}", adapter._handle_get_response)
     app.router.add_delete("/v1/responses/{response_id}", adapter._handle_delete_response)
+    app.router.add_get("/api/threads", adapter._handle_list_threads)
+    app.router.add_post("/api/threads", adapter._handle_create_thread)
+    app.router.add_get("/api/threads/{thread_id}", adapter._handle_get_thread)
+    app.router.add_post("/api/threads/{thread_id}/messages", adapter._handle_thread_message)
+    app.router.add_post("/api/threads/{thread_id}/{action}", adapter._handle_thread_action)
     return app
 
 
@@ -2182,3 +2204,63 @@ class TestSessionIdHeader:
             call_kwargs = mock_run.call_args.kwargs
             assert call_kwargs["conversation_history"] == []
             assert call_kwargs["session_id"] == "some-session"
+
+
+class TestThreadEndpoints:
+    @pytest.mark.asyncio
+    async def test_list_threads_returns_store_rows(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        adapter = _make_adapter()
+        thread = adapter._ensure_thread_hub().create_thread("Shared task thread")
+        request = MagicMock()
+        request.query = {}
+        request.headers = {}
+
+        resp = await adapter._handle_list_threads(request)
+
+        assert resp.status == 200
+        data = json.loads(resp.text)
+        assert len(data["threads"]) == 1
+        assert data["threads"][0]["thread_id"] == thread["thread_id"]
+
+    @pytest.mark.asyncio
+    async def test_post_thread_message_amends_primary_task(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        adapter = _make_adapter()
+        thread = adapter._ensure_thread_hub().create_thread("Shared task thread", primary_task_id="task_123")
+        adapter.amend_managed_task = AsyncMock(return_value={"task_id": "task_123", "thread_id": thread["thread_id"]})
+        request = MagicMock()
+        request.headers = {}
+        request.match_info = {"thread_id": thread["thread_id"]}
+        request.json = AsyncMock(return_value={"content": "补充一个风险章节", "role": "user", "channel": "browser"})
+
+        resp = await adapter._handle_thread_message(request)
+
+        assert resp.status == 201
+        data = json.loads(resp.text)
+        assert data["message"]["content"] == "补充一个风险章节"
+        adapter.amend_managed_task.assert_awaited_once_with("task_123", "补充一个风险章节")
+
+    @pytest.mark.asyncio
+    async def test_bind_weixin_updates_task_target(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        adapter = _make_adapter()
+        registry = adapter._ensure_task_registry()
+        task = registry.create_task(
+            title="共享任务",
+            prompt="写方案",
+            source="browser",
+            session_id="session-1",
+        )
+        request = MagicMock()
+        request.headers = {}
+        request.match_info = {"thread_id": task["thread_id"], "action": "bind_weixin"}
+        request.json = AsyncMock(return_value={"chat_id": "wx-chat-1", "user_id": "wx-user-1"})
+        adapter._notify_weixin_task = AsyncMock(return_value=None)
+
+        resp = await adapter._handle_thread_action(request)
+
+        assert resp.status == 200
+        data = json.loads(resp.text)
+        assert data["task"]["weixin_chat_id"] == "wx-chat-1"
+        assert data["binding"]["external_chat_id"] == "wx-chat-1"

@@ -65,6 +65,8 @@ from gateway.platforms.base import (
 )
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write
+from gateway.thread_hub import ThreadHub
+from gateway.thread_task_registry import ThreadTaskRegistry
 
 ILINK_BASE_URL = "https://ilinkai.weixin.qq.com"
 WEIXIN_CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
@@ -975,6 +977,54 @@ def _save_sync_buf(hermes_home: str, account_id: str, sync_buf: str) -> None:
     atomic_json_write(path, {"get_updates_buf": sync_buf})
 
 
+def _activity_path(hermes_home: str, account_id: str) -> Path:
+    return _account_dir(hermes_home) / f"{account_id}.activity.json"
+
+
+def _load_recent_chats(hermes_home: str, account_id: str) -> list[dict[str, Any]]:
+    path = _activity_path(hermes_home, account_id)
+    if not path.exists():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        chats = payload.get("recent_chats", [])
+        return chats if isinstance(chats, list) else []
+    except Exception:
+        return []
+
+
+def _save_recent_chat(
+    hermes_home: str,
+    account_id: str,
+    *,
+    chat_id: str,
+    user_id: str,
+    chat_type: str,
+    preview: str,
+) -> None:
+    if not account_id or not chat_id:
+        return
+    chats = _load_recent_chats(hermes_home, account_id)
+    filtered = [
+        chat for chat in chats
+        if not (
+            str(chat.get("chat_id") or "") == str(chat_id)
+            and str(chat.get("user_id") or "") == str(user_id)
+        )
+    ]
+    filtered.insert(
+        0,
+        {
+            "chat_id": chat_id,
+            "user_id": user_id,
+            "chat_type": chat_type,
+            "preview": preview[:120],
+            "last_seen_at": time.time(),
+        },
+    )
+    atomic_json_write(_activity_path(hermes_home, account_id), {"recent_chats": filtered[:10]})
+
+
 async def qr_login(
     hermes_home: str,
     *,
@@ -1130,6 +1180,8 @@ class WeixinAdapter(BasePlatformAdapter):
         self._send_session: Optional[aiohttp.ClientSession] = None
         self._poll_task: Optional[asyncio.Task] = None
         self._dedup = MessageDeduplicator(ttl_seconds=MESSAGE_DEDUP_TTL_SECONDS)
+        self._thread_hub = ThreadHub()
+        self._task_registry = ThreadTaskRegistry()
 
         self._account_id = str(extra.get("account_id") or os.getenv("WEIXIN_ACCOUNT_ID", "")).strip()
         self._token = str(config.token or extra.get("token") or os.getenv("WEIXIN_TOKEN", "")).strip()
@@ -1178,6 +1230,59 @@ class WeixinAdapter(BasePlatformAdapter):
         if isinstance(value, (list, tuple, set)):
             return [str(item).strip() for item in value if str(item).strip()]
         return [str(value).strip()] if str(value).strip() else []
+
+    def _parse_control_command(self, text: str) -> Optional[tuple[str, str, str]]:
+        """Parse Chinese control commands.
+        
+        Returns (command_type, task_id, extra) or None if not a control command.
+        Command types: 'pause', 'resume', 'cancel', 'amend'.
+        """
+        if not text:
+            return None
+        
+        # Remove leading/trailing whitespace
+        text = text.strip()
+        
+        # Match patterns like "暂停任务 task_abc123" or "暂停任务 abc123"
+        # Patterns for Chinese command prefixes
+        patterns = [
+            (r'^暂停任务\s+(\S+)', 'pause'),
+            (r'^恢复任务\s+(\S+)', 'resume'),
+            (r'^取消任务\s+(\S+)', 'cancel'),
+            (r'^修改任务\s+(\S+)\s+(.+)$', 'amend'),
+        ]
+        
+        for pattern, cmd in patterns:
+            match = re.match(pattern, text)
+            if match:
+                if cmd == 'amend':
+                    task_id = match.group(1)
+                    extra = match.group(2)
+                    return (cmd, task_id, extra)
+                else:
+                    task_id = match.group(1)
+                    return (cmd, task_id, '')
+        
+        # Also support English commands for testing
+        en_patterns = [
+            (r'^pause task\s+(\S+)', 'pause'),
+            (r'^resume task\s+(\S+)', 'resume'),
+            (r'^cancel task\s+(\S+)', 'cancel'),
+            (r'^amend task\s+(\S+)\s+(.+)$', 'amend'),
+        ]
+        
+        for pattern, cmd in en_patterns:
+            match = re.match(pattern, text)
+            if match:
+                if cmd == 'amend':
+                    task_id = match.group(1)
+                    extra = match.group(2)
+                    return (cmd, task_id, extra)
+                else:
+                    task_id = match.group(1)
+                    return (cmd, task_id, '')
+        
+        return None
 
     async def connect(self) -> bool:
         if not check_weixin_requirements():
@@ -1354,6 +1459,116 @@ class WeixinAdapter(BasePlatformAdapter):
             timestamp=datetime.now(),
         )
         logger.info("[%s] inbound from=%s type=%s media=%d", self.name, _safe_id(sender_id), source.chat_type, len(media_paths))
+        _save_recent_chat(
+            self._hermes_home,
+            self._account_id,
+            chat_id=effective_chat_id,
+            user_id=sender_id,
+            chat_type=str(chat_type),
+            preview=text or "",
+        )
+
+        # Phase 3: ThreadHub integration for Weixin
+        try:
+            api_adapter = None
+            runner = getattr(self, "gateway_runner", None)
+            if runner and getattr(runner, "adapters", None):
+                api_adapter = runner.adapters.get(Platform.API_SERVER)
+            # 1. Route message to ThreadHub
+            # Determine channel ID for Weixin platform
+            channel_id = effective_chat_id  # Use chat ID as channel identifier
+            # Try to resolve an active thread bound to this Weixin channel
+            thread_id = self._thread_hub.resolve_active_thread_for_channel(
+                channel="weixin",
+                external_chat_id=channel_id,
+                external_user_id=sender_id,
+            )
+            
+            # Append message to thread if we have a thread_id
+            if thread_id:
+                self._thread_hub.append_message(
+                    thread_id=thread_id,
+                    channel="weixin",
+                    role="user",
+                    author_ref=sender_id,
+                    content=text,
+                )
+                logger.debug("[%s] Appended message to thread %s", self.name, thread_id)
+            
+            # 2. Handle control commands
+            if text:
+                parsed = self._parse_control_command(text)
+                if parsed:
+                    cmd, raw_task_id, extra = parsed
+                    # Resolve short task ID to full task ID
+                    task_id = self._task_registry.resolve_task_id(raw_task_id)
+                    if not task_id:
+                        # If resolution fails, try using raw_task_id directly
+                        task_id = raw_task_id
+                    task_snapshot = self._task_registry.get_task(task_id)
+                    if task_snapshot and task_snapshot.get("thread_id"):
+                        self._thread_hub.bind_channel(
+                            thread_id=task_snapshot["thread_id"],
+                            channel="weixin",
+                            external_chat_id=channel_id,
+                            external_user_id=sender_id,
+                        )
+                    
+                    # Execute control action
+                    try:
+                        if api_adapter is not None and cmd == "pause":
+                            await api_adapter.pause_managed_task(task_id)
+                            reply = f"任务 {task_id} 已暂停"
+                        elif api_adapter is not None and cmd == "resume":
+                            await api_adapter.resume_managed_task(task_id)
+                            reply = f"任务 {task_id} 已恢复"
+                        elif api_adapter is not None and cmd == "cancel":
+                            await api_adapter.cancel_managed_task(task_id)
+                            reply = f"任务 {task_id} 已取消"
+                        elif api_adapter is not None and cmd == "amend":
+                            await api_adapter.amend_managed_task(task_id, extra)
+                            reply = f"任务 {task_id} 已修改"
+                        elif cmd == "pause":
+                            self._task_registry.pause_task(task_id)
+                            reply = f"任务 {task_id} 已暂停"
+                        elif cmd == "resume":
+                            self._task_registry.resume_task(task_id)
+                            reply = f"任务 {task_id} 已恢复"
+                        elif cmd == "cancel":
+                            self._task_registry.cancel_task(task_id)
+                            reply = f"任务 {task_id} 已取消"
+                        elif cmd == "amend":
+                            self._task_registry.amend_task(task_id, extra)
+                            reply = f"任务 {task_id} 已修改"
+                        else:
+                            reply = f"未知命令: {cmd}"
+                        
+                        # Send confirmation to user
+                        await self.send(effective_chat_id, reply)
+                        logger.info("[%s] Control command executed: %s %s", self.name, cmd, task_id)
+                        return  # Skip normal handle_message for control commands
+                    except Exception as e:
+                        logger.error("[%s] Control command failed: %s", self.name, e, exc_info=True)
+                        await self.send(effective_chat_id, f"命令执行失败: {str(e)}")
+                        return
+                elif thread_id:
+                    thread_info = self._thread_hub.load_thread_timeline(thread_id)
+                    primary_task_id = str((thread_info.get("thread") or {}).get("primary_task_id") or "").strip()
+                    if primary_task_id and api_adapter is not None:
+                        self._thread_hub.bind_channel(
+                            thread_id=thread_id,
+                            channel="weixin",
+                            external_chat_id=channel_id,
+                            external_user_id=sender_id,
+                        )
+                        await api_adapter.amend_managed_task(primary_task_id, text)
+                        logger.info("[%s] Routed free-form Weixin message into task thread %s", self.name, thread_id)
+                        return
+        except Exception as e:
+            logger.error("[%s] ThreadHub integration error: %s", self.name, e, exc_info=True)
+            # Continue with normal handling even if ThreadHub fails
+        
+        # Normal message handling (non-control or fallback)
         await self.handle_message(event)
 
     def _is_dm_allowed(self, sender_id: str) -> bool:

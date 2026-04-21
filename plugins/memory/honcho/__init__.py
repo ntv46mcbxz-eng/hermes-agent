@@ -293,6 +293,12 @@ class HonchoMemoryProvider(MemoryProvider):
                 logger.debug("Honcho not configured — plugin inactive")
                 return
 
+            # Override peer_name with gateway user_id for per-user memory scoping.
+            # Gateway sessions must not share a static configured peer identity.
+            _gw_user_id = kwargs.get("user_id")
+            _platform = kwargs.get("platform")
+            if _gw_user_id and (_platform or not cfg.peer_name):
+                cfg.peer_name = _gw_user_id
             self._config = cfg
 
             # ----- B1: recall_mode from config -----

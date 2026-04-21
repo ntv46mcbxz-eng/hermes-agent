@@ -5,12 +5,19 @@
 
 # Dependencies
 node_modules
-.venv
+.venv/
+venv/
+hermes_agent.egg-info/
 
 # CI/CD
 .github
 
 # Environment files
 .env
+
+# Python caches
+.pytest_cache/
+__pycache__/
+*.pyc
 
 *.md

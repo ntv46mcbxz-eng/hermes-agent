@@ -252,6 +252,8 @@ def setup_logging(
     if root.level == logging.NOTSET or root.level > level:
         root.setLevel(level)
 
+    _restore_component_loggers(level)
+
     # Suppress noisy third-party loggers.
     for name in _NOISY_LOGGERS:
         logging.getLogger(name).setLevel(logging.WARNING)
@@ -284,6 +286,8 @@ def setup_verbose_logging() -> None:
     # Lower root logger level so DEBUG records reach all handlers.
     if root.level > logging.DEBUG:
         root.setLevel(logging.DEBUG)
+
+    _restore_component_loggers(logging.DEBUG)
 
     # Keep third-party libraries at WARNING to reduce noise.
     for name in _NOISY_LOGGERS:
@@ -365,6 +369,24 @@ def _add_rotating_handler(
     if log_filter is not None:
         handler.addFilter(log_filter)
     logger.addHandler(handler)
+
+
+def _restore_component_loggers(level: int) -> None:
+    """Undo test/runtime logger state that would bypass the root handlers."""
+    prefixes = tuple(
+        prefix
+        for group in COMPONENT_PREFIXES.values()
+        for prefix in group
+    )
+    for name, logger_obj in logging.root.manager.loggerDict.items():
+        if not isinstance(logger_obj, logging.Logger):
+            continue
+        if not name.startswith(prefixes):
+            continue
+        logger_obj.disabled = False
+        logger_obj.propagate = True
+        if logger_obj.level != logging.NOTSET and logger_obj.level > level:
+            logger_obj.setLevel(logging.NOTSET)
 
 
 def _read_logging_config():

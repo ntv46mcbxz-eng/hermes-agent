@@ -1,0 +1,10 @@
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1
+
+RUN pip install --no-cache-dir aiohttp==3.13.3
+
+COPY deploy /opt/hermes/deploy
+WORKDIR /opt/hermes
+
+CMD ["python", "-m", "deploy.hermes.console.app"]
