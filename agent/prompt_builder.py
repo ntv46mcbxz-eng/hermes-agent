@@ -808,6 +808,10 @@ def build_skills_system_prompt(
             + "\n".join(index_lines) + "\n"
             "</available_skills>\n"
             "\n"
+            "If the user mentions China power industry research, electricity markets, "
+            "new energy, energy storage, grid investment, or Chinese power policy, "
+            "prefer loading `china-power-research` when it is available.\n"
+            "\n"
             "Only proceed without loading a skill if genuinely none are relevant to the task."
         )
 

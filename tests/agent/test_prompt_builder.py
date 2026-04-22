@@ -960,6 +960,21 @@ class TestBuildSkillsSystemPromptConditional:
         )
         assert "notes" in result
 
+    def test_prompt_includes_china_power_nudge_when_skill_available(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        skill_dir = tmp_path / "skills" / "research" / "china-power-research"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: china-power-research\ndescription: China power research workspace\n---\n"
+        )
+        result = build_skills_system_prompt(
+            available_tools={"terminal", "read_file"},
+            available_toolsets={"terminal", "file"},
+        )
+        assert "china-power-research" in result
+        assert "new energy" in result
+        assert "Chinese power policy" in result
+
     def test_no_args_shows_all_skills(self, monkeypatch, tmp_path):
         """Backward compat: calling with no args shows everything."""
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -1068,6 +1083,5 @@ class TestOpenAIModelExecutionGuidance:
 # =========================================================================
 # Budget warning history stripping
 # =========================================================================
-
 
 
