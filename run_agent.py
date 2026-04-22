@@ -699,10 +699,7 @@ def _sanitize_tool_payloads_non_ascii(tools: list | None) -> bool:
     """
     if not isinstance(tools, list):
         return False
-    sanitized, changed = _sanitize_structure_non_ascii(tools)
-    if changed:
-        tools[:] = sanitized
-    return changed
+    return _sanitize_structure_non_ascii(tools)
 
 
 

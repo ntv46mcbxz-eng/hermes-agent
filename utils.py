@@ -178,6 +178,14 @@ def safe_json_loads(text: str, default: Any = None) -> Any:
         return default
 
 
+def read_json_file(path: Union[str, Path], default: Any = None) -> Any:
+    """Read and parse a JSON file, returning *default* on any error."""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return default
+
+
 # ─── Environment Variable Helpers ─────────────────────────────────────────────
 
 

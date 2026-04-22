@@ -2667,7 +2667,7 @@ def _is_service_running() -> bool:
                 )
                 if result.stdout.strip() == "active":
                     return True
-            except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+            except (RuntimeError, subprocess.TimeoutExpired, FileNotFoundError, OSError):
                 pass
 
         if system_unit_exists:
@@ -2678,7 +2678,7 @@ def _is_service_running() -> bool:
                 )
                 if result.stdout.strip() == "active":
                     return True
-            except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+            except (RuntimeError, subprocess.TimeoutExpired, FileNotFoundError, OSError):
                 pass
 
         return False
